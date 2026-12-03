@@ -133,36 +133,22 @@ async def test_evaluate_interview_answer_formats_prompt_once(
     builder.build_answer_evaluation_prompt.assert_called_once()
 
 
-@patch("app.api.routes.interviews.get_job_manager")
-@patch(
-    "app.api.routes.interviews.validate_interview_answer_request",
-    new_callable=AsyncMock,
-)
-def test_evaluate_interview_answer_enqueues_job(
-    mock_validate,
-    mock_get_manager,
-    client,
-):
-    manager = MagicMock()
-    manager.enqueue.return_value = "answer-job-123"
-    manager.queue_depth = 2
-    mock_get_manager.return_value = manager
-
+@patch("app.services.interview_service.get_llm_service")
+@patch("app.services.interview_service.get_resume_content", new_callable=AsyncMock)
+def test_evaluate_interview_answer_returns_feedback(mock_content, mock_llm, client):
+    mock_content.return_value = MOCK_RESUME_TEXT
+    mock_llm.return_value = _mock_llm_service(MOCK_FEEDBACK_JSON)
     response = client.post(
         f"{settings.API_PREFIX}/interviews/answer",
         json=_answer_payload(),
     )
-
-    assert response.status_code == 202
-    assert response.json()["data"] == {
-        "job_id": "answer-job-123",
-        "job_type": "interview_answer",
-        "status": "pending",
-        "queue_depth": 2,
-    }
-    mock_validate.assert_awaited_once()
-    manager.enqueue.assert_called_once()
-    assert manager.enqueue.call_args.args[0] == "interview_answer"
+    assert response.status_code == 200
+    assert response.json()["code"] == 200
+    assert response.json()["data"]["question_id"] == "q2"
+    assert response.json()["data"]["score"] == 82
+    assert response.json()["data"]["scoring_breakdown"]["relevance"] == 24
+    mock_content.assert_awaited_once()
+    mock_llm.return_value.generate_text.assert_awaited_once()
 
 
 @patch("app.services.interview_service.get_llm_service")

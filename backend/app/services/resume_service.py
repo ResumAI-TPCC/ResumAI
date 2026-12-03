@@ -29,7 +29,12 @@ from app.schemas.resume_schema import (
     ResumeUploadData,
     ResumeUploadResponse,
 )
-from app.services.storage.gcs_service import get_gcs_client, upload_file_to_gcs
+from app.services.storage.gcs_service import (
+    GCS_RETRY,
+    GCS_RPC_TIMEOUT,
+    get_gcs_client,
+    upload_file_to_gcs,
+)
 from app.services.parsers.document_parser import (
     parse_pdf_to_markdown,
     parse_docx_to_markdown,
@@ -146,28 +151,26 @@ async def get_resume_content(session_id: str) -> str:
     # 1. Validate session ID format to prevent path traversal
     validate_session_id(session_id)
     
-    # 2. Connect to GCS and find session files
-    client = get_gcs_client()
-    bucket = client.bucket(settings.GCS_BUCKET_NAME)
-    
-    prefix = f"{settings.GCS_OBJECT_PREFIX.strip('/')}/{session_id}/"
-    blobs = list(client.list_blobs(bucket, prefix=prefix))
-    
-    if not blobs:
+    # The GCS iterator performs I/O when consumed, not just when constructed.
+    # Keep credential/client setup and the complete iteration off the event loop.
+    target_blob = await run_in_threadpool(_find_resume_blob, session_id)
+
+    if target_blob is None:
         raise HTTPException(
             status_code=SESSION_NOT_FOUND.code,
             detail=SESSION_NOT_FOUND.detail,
         )
-    
-    # 3. Take the first file in the session directory
-    target_blob = blobs[0]
     
     # Note: Session expiry validation currently commented out in original code
     # validate_session_expiry(target_blob)
     
     # 4. Download file content
     filename = target_blob.name
-    content_bytes = await run_in_threadpool(target_blob.download_as_bytes)
+    content_bytes = await run_in_threadpool(
+        target_blob.download_as_bytes,
+        timeout=GCS_RPC_TIMEOUT,
+        retry=GCS_RETRY,
+    )
     
     # 5. Parse content based on file extension
     ext = Path(filename).suffix.lower()
@@ -190,6 +193,22 @@ async def get_resume_content(session_id: str) -> str:
 # ============================================================================
 # Private Helper Functions
 # ============================================================================
+
+
+def _find_resume_blob(session_id: str):
+    """Resolve the first session object within bounded GCS network calls."""
+    client = get_gcs_client()
+    bucket = client.bucket(settings.GCS_BUCKET_NAME)
+    object_prefix = settings.GCS_OBJECT_PREFIX.strip("/")
+    prefix = f"{object_prefix}/{session_id}/" if object_prefix else f"{session_id}/"
+    blobs = client.list_blobs(
+        bucket,
+        prefix=prefix,
+        max_results=1,
+        timeout=GCS_RPC_TIMEOUT,
+        retry=GCS_RETRY,
+    )
+    return next(iter(blobs), None)
 
 
 async def _read_file_content(file: UploadFile) -> bytes:

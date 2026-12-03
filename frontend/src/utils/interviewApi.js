@@ -2,11 +2,9 @@ import {
   DEFAULT_QUESTION_COUNT,
   REPORT_ACTION_LIBRARY,
 } from '../constants/interview'
-import { ENV } from '../config/env.js'
-import { pollJobResult } from './api.js'
+import { requestLlmResult } from './api.js'
 
 const interviewStore = new Map()
-const API_BASE_URL = ENV.API_BASE_URL
 
 const delay = (ms) => new Promise((resolve) => {
   globalThis.setTimeout(resolve, ms)
@@ -19,32 +17,6 @@ const humanizeType = (value = 'question') => value
   .filter(Boolean)
   .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
   .join(' ')
-
-async function readJson(response) {
-  try {
-    return await response.json()
-  } catch {
-    return null
-  }
-}
-
-function getApiErrorMessage(errorData, fallback) {
-  if (!errorData) return fallback
-  if (typeof errorData.detail === 'string') return errorData.detail
-  if (typeof errorData.message === 'string') return errorData.message
-
-  if (Array.isArray(errorData.detail)) {
-    const details = errorData.detail
-      .map((item) => item?.msg || item?.message)
-      .filter(Boolean)
-
-    if (details.length > 0) {
-      return details.join(' ')
-    }
-  }
-
-  return fallback
-}
 
 function normalizeBackendQuestion(question, index) {
   const type = question?.type || 'question'
@@ -120,7 +92,7 @@ function buildReport(session) {
   }
 }
 
-export async function startInterview(payload) {
+export async function startInterview(payload, controller = null) {
   const questionCount = payload.question_count || DEFAULT_QUESTION_COUNT
   const requestBody = {
     session_id: payload.session_id,
@@ -130,32 +102,7 @@ export async function startInterview(payload) {
     question_count: questionCount,
   }
 
-  let response
-  try {
-    response = await fetch(`${API_BASE_URL}/interviews/start`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(requestBody),
-    })
-  } catch {
-    throw new Error('Unable to reach the interview service. Please make sure the backend is running.')
-  }
-
-  const result = await readJson(response)
-  if (!response.ok) {
-    throw new Error(
-      getApiErrorMessage(result, `Failed to start mock interview: ${response.status}`)
-    )
-  }
-
-  const jobId = result?.data?.job_id
-  if (!jobId) {
-    throw new Error('Invalid mock interview submission response from server.')
-  }
-
-  const data = await pollJobResult(jobId)
+  const data = await requestLlmResult('/interviews/start', requestBody, controller)
   const interviewId = data?.interview_id
   const questions = Array.isArray(data?.questions)
     ? data.questions.map(normalizeBackendQuestion)
@@ -178,7 +125,7 @@ export async function startInterview(payload) {
   }
 }
 
-export async function submitInterviewAnswer(payload) {
+export async function submitInterviewAnswer(payload, controller = null) {
   const session = interviewStore.get(payload.interview_id)
 
   if (!session) {
@@ -205,33 +152,8 @@ export async function submitInterviewAnswer(payload) {
     company_name: session.context.company_name || '',
   }
 
-  let response
-  try {
-    response = await fetch(`${API_BASE_URL}/interviews/answer`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(requestBody),
-    })
-  } catch {
-    throw new Error('Unable to reach the interview service. Please make sure the backend is running.')
-  }
-
-  const result = await readJson(response)
-  if (!response.ok) {
-    throw new Error(
-      getApiErrorMessage(result, `Failed to evaluate your answer: ${response.status}`)
-    )
-  }
-
-  const jobId = result?.data?.job_id
-  if (!jobId) {
-    throw new Error('Invalid answer evaluation submission response from server.')
-  }
-
   const feedback = normalizeAnswerFeedback(
-    await pollJobResult(jobId),
+    await requestLlmResult('/interviews/answer', requestBody, controller),
     payload.question_id
   )
 

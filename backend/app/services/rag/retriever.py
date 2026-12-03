@@ -4,6 +4,8 @@ Semantic retrieval over the resume knowledge base.
 
 import asyncio
 import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from app.core.config import settings
@@ -14,6 +16,12 @@ from .knowledge_base import build_knowledge_base, get_store
 logger = logging.getLogger(__name__)
 
 DEFAULT_TOP_K = 3
+
+# Only one optional retrieval may run per process. A timed-out request cannot
+# stop a running Python thread, so retain admission until the actual Future is
+# done. New requests then skip RAG instead of accumulating abandoned workers.
+_retrieval_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag")
+_retrieval_slot = threading.BoundedSemaphore(1)
 
 # gemini-embedding-001 caps the number of input tokens per request. Bound the
 # query well under that limit (~4 chars/token) so a long, multi-page resume
@@ -71,8 +79,8 @@ async def retrieve(
 ) -> list[str]:
     """Retrieve relevant resume guidance without blocking the event loop.
 
-    Embedding stalls must not block the serial job-queue worker: wrap the
-    sync path in ``asyncio.wait_for`` and degrade to no context on timeout.
+    Initialize the cached knowledge base on demand inside this request. Skip
+    retrieval when its sole worker is busy and degrade to no context on failure.
     """
     if not query or not query.strip():
         return []
@@ -83,9 +91,24 @@ async def retrieve(
         else timeout_seconds
     )
 
+    if timeout <= 0:
+        return []
+    slot = _retrieval_slot
+    if not slot.acquire(blocking=False):
+        logger.info("RAG retrieval busy; continuing without context")
+        return []
+
     try:
+        try:
+            future = _retrieval_executor.submit(_sync_retrieve, query, top_k, embedder)
+        except BaseException:
+            slot.release()
+            raise
+        # This callback also runs if queued work is cancelled before starting.
+        # If work already started, it releases the slot only when the thread ends.
+        future.add_done_callback(lambda _future: slot.release())
         results = await asyncio.wait_for(
-            asyncio.to_thread(_sync_retrieve, query, top_k, embedder),
+            asyncio.wrap_future(future),
             timeout=timeout,
         )
     except asyncio.TimeoutError:

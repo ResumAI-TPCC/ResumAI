@@ -16,6 +16,30 @@ from app.core.config import settings
 # Some SDK defaults treat embed_query as RETRIEVAL_DOCUMENT; never rely on that.
 QUERY_TASK_TYPE = "RETRIEVAL_QUERY"
 DOCUMENT_TASK_TYPE = "RETRIEVAL_DOCUMENT"
+EMBEDDING_RPC_TIMEOUT_SECONDS = 5.0
+
+
+class _BoundedEmbeddingRPC:
+    """Apply deadlines to the two RPCs used by the locked LangChain adapter.
+
+    langchain-google-genai 3.2.0 exposes request_options, but its sync embedding
+    methods do not forward those options to the underlying client. Wrap this
+    embedder's private client instead of changing shared SDK state. RAG is an
+    optional enhancement, so a failed RPC should degrade without retries.
+    """
+
+    def __init__(self, client):
+        self._client = client
+
+    def embed_content(self, request):
+        return self._client.embed_content(
+            request, timeout=EMBEDDING_RPC_TIMEOUT_SECONDS, retry=None
+        )
+
+    def batch_embed_contents(self, request):
+        return self._client.batch_embed_contents(
+            request, timeout=EMBEDDING_RPC_TIMEOUT_SECONDS, retry=None
+        )
 
 
 class GeminiEmbedder:
@@ -31,6 +55,7 @@ class GeminiEmbedder:
             model=self.model,
             google_api_key=self.api_key,
         )
+        self.client.client = _BoundedEmbeddingRPC(self.client.client)
 
     def embed(self, text: str) -> list[float]:
         """Embed a single non-empty query string."""

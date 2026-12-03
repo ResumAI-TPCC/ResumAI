@@ -9,9 +9,8 @@
  * - AbortController support for cancellation
  * - Better error classification
  *
- * RA-82: LLM endpoints (/analyze, /match, /optimize) return a job_id
- * immediately (202 Accepted). Callers use pollJobResult() to wait for
- * completion. The three public functions encapsulate submit + poll internally.
+ * LLM endpoints return their result in the original HTTP request. A legacy
+ * 202 response is supported during rollout, but a 200 response never polls.
  */
 
 import { ENV } from '../config/env.js'
@@ -19,9 +18,9 @@ import { ENV } from '../config/env.js'
 const API_BASE_URL = ENV.API_BASE_URL;
 const DEFAULT_TIMEOUT = 60000; // 60 seconds
 
-// RA-82: Polling configuration
-const POLL_INTERVAL_MS = 2000;   // check every 2 seconds
-const POLL_TIMEOUT_MS  = 120000; // give up after 2 minutes
+// Includes cold start, server processing, and reading the response body.
+const LLM_TIMEOUT_MS = 270000;
+const POLL_INTERVAL_MS = 2000;
 
 /**
  * Custom error class for API errors with classification
@@ -49,55 +48,61 @@ export const ErrorTypes = {
 };
 
 /**
- * Create a timeout promise that rejects after specified milliseconds
- * @param {number} ms - Timeout in milliseconds
- * @param {AbortController} controller - AbortController to cancel the request
- * @returns {{ promise: Promise<never>, clear: () => void }}
+ * Keep one deadline active through fetch, JSON parsing, and legacy polling.
+ * Cancellation also rejects if a transport has not yet reacted to abort().
  */
-function createTimeoutPromise(ms, controller) {
-  let timeoutId;
+async function withLlmDeadline(operation, externalController) {
+  const controller = new AbortController();
+  const externalSignal = externalController?.signal;
+  if (externalSignal?.aborted) {
+    throw new ApiError('Request cancelled', ErrorTypes.CANCELLED);
+  }
 
-  const promise = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => {
-      controller.abort();
-      reject(new ApiError(
-        `Request timed out after ${ms / 1000} seconds`,
-        ErrorTypes.TIMEOUT_ERROR
-      ));
-    }, ms);
-
-    controller.signal.addEventListener('abort', () => {
-      clearTimeout(timeoutId);
-    });
+  let timedOut = false;
+  const abortError = () => new ApiError(
+    timedOut ? 'Request timed out after 270 seconds. Please try again.' : 'Request cancelled',
+    timedOut ? ErrorTypes.TIMEOUT_ERROR : ErrorTypes.CANCELLED
+  );
+  const abortRequest = () => controller.abort();
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(abortError());
+    controller.signal.addEventListener('abort', onAbort, { once: true });
   });
-
-  return {
-    promise,
-    clear: () => clearTimeout(timeoutId),
-  };
-}
-
-/**
- * Wrap fetch with timeout and abort support
- * @param {string} url - Request URL
- * @param {Object} options - Fetch options
- * @param {AbortController} controller - AbortController for cancellation
- * @param {number} timeout - Timeout in milliseconds
- * @returns {Promise<Response>} - Fetch response
- */
-async function fetchWithTimeout(url, options, controller, timeout = DEFAULT_TIMEOUT) {
-  const { promise: timeoutPromise, clear } = createTimeoutPromise(timeout, controller);
+  externalSignal?.addEventListener('abort', abortRequest, { once: true });
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, LLM_TIMEOUT_MS);
 
   try {
-    return await Promise.race([
-      fetch(url, {
-        ...options,
-        signal: controller.signal,
-      }),
-      timeoutPromise,
-    ]);
+    return await Promise.race([operation(controller.signal), aborted]);
+  } catch (error) {
+    if (controller.signal.aborted) throw abortError();
+    if (error instanceof ApiError) throw error;
+    if (error?.name === 'AbortError') {
+      throw new ApiError('Request cancelled', ErrorTypes.CANCELLED, error);
+    }
+    throw new ApiError('Unable to reach the server. Please try again.', ErrorTypes.NETWORK_ERROR, error);
   } finally {
-    clear();
+    clearTimeout(timeoutId);
+    controller.signal.removeEventListener('abort', onAbort);
+    externalSignal?.removeEventListener('abort', abortRequest);
+  }
+}
+
+const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+function invalidResponse() {
+  return new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
+}
+
+async function readJsonResponse(response) {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
+    throw invalidResponse();
   }
 }
 
@@ -110,21 +115,24 @@ async function handleErrorResponse(response) {
   let errorData;
   try {
     errorData = await response.json();
-  } catch {
-    errorData = { detail: `HTTP error: ${response.status}` };
+  } catch (error) {
+    if (error?.name === 'AbortError') throw error;
   }
 
-  const errorMessage = errorData.detail || errorData.message || `Request failed with status ${response.status}`;
-
-  if (response.status >= 500) {
-    throw new ApiError(errorMessage, ErrorTypes.SERVER_ERROR);
-  }
-  
-  if (response.status >= 400) {
-    throw new ApiError(errorMessage, ErrorTypes.CLIENT_ERROR);
-  }
-
-  throw new ApiError(errorMessage, ErrorTypes.UNKNOWN_ERROR);
+  const validationDetails = Array.isArray(errorData?.detail)
+    ? errorData.detail.map((item) => item?.msg || item?.message).filter(Boolean).join(' ')
+    : '';
+  const fallback = response.status === 429
+    ? 'Server is busy. Please try again in a moment.'
+    : `Request failed with status ${response.status}`;
+  const errorMessage = (typeof errorData?.detail === 'string' && errorData.detail)
+    || (typeof errorData?.message === 'string' && errorData.message)
+    || validationDetails
+    || fallback;
+  const type = response.status === 504 ? ErrorTypes.TIMEOUT_ERROR
+    : response.status === 429 || response.status >= 500 ? ErrorTypes.SERVER_ERROR
+      : ErrorTypes.CLIENT_ERROR;
+  throw new ApiError(errorMessage, type);
 }
 
 /**
@@ -139,75 +147,69 @@ function sleep(ms, signal = null) {
       return;
     }
 
-    const timeoutId = setTimeout(resolve, ms);
-
-    if (signal) {
-      signal.addEventListener('abort', () => {
-        clearTimeout(timeoutId);
-        reject(new ApiError('Request cancelled', ErrorTypes.CANCELLED));
-      }, { once: true });
-    }
+    const onAbort = () => {
+      clearTimeout(timeoutId);
+      reject(new ApiError('Request cancelled', ErrorTypes.CANCELLED));
+    };
+    const timeoutId = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
 /**
- * Poll GET /jobs/{jobId} until the job reaches a terminal state.
- *
- * @param {string} jobId - The job_id returned by a submit endpoint
- * @param {AbortController} [controller] - Optional AbortController for cancellation
- * @returns {Promise<Object>} The `result` payload from the completed job
- * @throws {ApiError} On job failure, timeout, or network error
+ * Temporary compatibility for an older backend during a staged deployment.
+ * The caller's single request deadline also covers these GETs and their bodies.
  */
-export async function pollJobResult(jobId, controller = null) {
-  const deadline = Date.now() + POLL_TIMEOUT_MS;
-  const signal = controller?.signal ?? null;
-
-  while (Date.now() < deadline) {
-    if (signal?.aborted) {
+async function pollLegacyJobResult(jobId, signal) {
+  while (true) {
+    if (signal.aborted) {
       throw new ApiError('Request cancelled', ErrorTypes.CANCELLED);
     }
-
-    let res;
-    try {
-      res = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { signal });
-    } catch (error) {
-      // Network error during fetch - log and continue polling
-      if (error.name === 'AbortError') {
-        throw new ApiError('Request cancelled', ErrorTypes.CANCELLED);
-      }
-      console.warn(`Fetch failed for job ${jobId}, retrying...`, error);
-      await sleep(POLL_INTERVAL_MS, signal);
-      continue;
+    const response = await fetch(`${API_BASE_URL}/jobs/${encodeURIComponent(jobId)}`, { signal });
+    if (!response.ok) await handleErrorResponse(response);
+    const body = await readJsonResponse(response);
+    if (body?.code !== 200 || body?.status !== 'ok' || !isRecord(body?.data)) {
+      throw invalidResponse();
     }
-
-    // Successfully got a response - now parse it
-    if (res.status === 404) {
-      throw new ApiError('Job not found or result has expired. Please try again.', ErrorTypes.CLIENT_ERROR);
-    }
-    if (!res.ok) {
-      throw new ApiError(`Polling error: ${res.status}`, ErrorTypes.SERVER_ERROR);
-    }
-
-    const body = await res.json();
-    const { status, result, error } = body?.data ?? {};
-
+    const { status, result, error } = body.data;
     if (status === 'completed') {
-      // Ensure we return the result even if it's null/undefined
-      // The caller should handle empty results
-      return result !== undefined ? result : {};
+      if (!isRecord(result)) throw invalidResponse();
+      return result;
     }
     if (status === 'failed') {
       throw new ApiError(error || 'Job processing failed. Please try again.', ErrorTypes.SERVER_ERROR);
     }
-    // status === 'pending' or 'processing' — keep polling
-
+    if (status !== 'pending' && status !== 'processing') throw invalidResponse();
     await sleep(POLL_INTERVAL_MS, signal);
   }
+}
 
-  throw new ApiError(
-    'Request timed out. The server is taking too long. Please try again.',
-    ErrorTypes.TIMEOUT_ERROR
-  );
+/**
+ * Submit one LLM operation and return its business data. Never retry a POST:
+ * a lost response does not prove that the server did not process the request.
+ */
+export async function requestLlmResult(path, payload, controller = null) {
+  return withLlmDeadline(async (signal) => {
+    const response = await fetch(`${API_BASE_URL}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal,
+    });
+    if (!response.ok) await handleErrorResponse(response);
+    const body = await readJsonResponse(response);
+    if (body?.code !== response.status || body?.status !== 'ok' || !isRecord(body?.data)) {
+      throw invalidResponse();
+    }
+    if (response.status === 200) return body.data;
+    if (response.status === 202 && typeof body.data.job_id === 'string' && body.data.job_id.trim()) {
+      return pollLegacyJobResult(body.data.job_id, signal);
+    }
+    throw invalidResponse();
+  }, controller);
 }
 
 /**
@@ -319,66 +321,9 @@ export async function analyzeResume(sessionId, controller = null) {
     throw new ApiError('Session ID is required and cannot be empty', ErrorTypes.VALIDATION_ERROR);
   }
 
-  const internalController = controller || new AbortController();
-
-  try {
-    const response = await fetchWithTimeout(
-      `${API_BASE_URL}/resumes/analyze`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ session_id: sessionId.trim() }),
-      },
-      internalController
-    );
-
-    // Handle different HTTP status codes
-    if (response.status === 400) {
-      const errorData = await response.json().catch(() => ({ detail: 'Invalid request' }));
-      throw new ApiError(
-        errorData.detail || errorData.message || 'Invalid request parameters',
-        ErrorTypes.CLIENT_ERROR
-      );
-    }
-
-    if (response.status === 404) {
-      const errorData = await response.json().catch(() => ({ detail: 'Resume not found' }));
-      throw new ApiError(
-        errorData.detail || errorData.message || 'Resume not found. Please upload your resume again.',
-        ErrorTypes.CLIENT_ERROR
-      );
-    }
-
-    // Handle 422 Unprocessable Entity - file format incompatible for analysis
-    if (response.status === 422) {
-      throw new ApiError(
-        'The file format is incompatible for analysis. Please use PDF or DOCX.',
-        ErrorTypes.CLIENT_ERROR
-      );
-    }
-
-    if (response.status === 429) {
-      throw new ApiError('Server is busy. Please try again in a moment.', ErrorTypes.SERVER_ERROR);
-    }
-
-    if (!response.ok) {
-      await handleErrorResponse(response);
-    }
-
-    const submitResult = await response.json();
-    const jobId = submitResult?.data?.job_id;
-    if (!jobId) {
-      throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
-    }
-
-    const jobResult = await pollJobResult(jobId, internalController);
-    return { status: 'ok', data: jobResult };
-  } catch (error) {
-    console.error('Error in analyzeResume:', error);
-    throw error;  // Re-throw to caller
-  }
+  const data = await requestLlmResult('/resumes/analyze', { session_id: sessionId.trim() }, controller);
+  if (!Array.isArray(data.suggestions)) throw invalidResponse();
+  return { status: 'ok', data };
 }
 
 /**
@@ -391,46 +336,14 @@ export async function analyzeResume(sessionId, controller = null) {
  * @returns {Promise<Object>} Match score and suggestions
  */
 export async function matchResumeWithJob(sessionId, jobDescription, jobTitle = '', companyName = '', controller = null) {
-  const internalController = controller || new AbortController();
-
-  try {
-    const response = await fetchWithTimeout(
-      `${API_BASE_URL}/resumes/match`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          session_id: sessionId,
-          job_description: jobDescription,
-          job_title: jobTitle,
-          company_name: companyName,
-        }),
-      },
-      internalController
-    );
-
-    if (response.status === 429) {
-      throw new ApiError('Server is busy. Please try again in a moment.', ErrorTypes.SERVER_ERROR);
-    }
-
-    if (!response.ok) {
-      await handleErrorResponse(response);
-    }
-
-    const submitResult = await response.json();
-    const jobId = submitResult?.data?.job_id;
-    if (!jobId) {
-      throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
-    }
-
-    const jobResult = await pollJobResult(jobId, internalController);
-    return { status: 'ok', data: jobResult };
-  } catch (error) {
-    console.error('Error in matchResumeWithJob:', error);
-    throw error;
-  }
+  const data = await requestLlmResult('/resumes/match', {
+    session_id: sessionId,
+    job_description: jobDescription,
+    job_title: jobTitle,
+    company_name: companyName,
+  }, controller);
+  if (!Number.isFinite(data.match_score) || !Array.isArray(data.suggestions)) throw invalidResponse();
+  return { status: 'ok', data };
 }
 
 /**
@@ -442,43 +355,11 @@ export async function matchResumeWithJob(sessionId, jobDescription, jobTitle = '
  * @returns {Promise<Object>} Encoded file data
  */
 export async function optimizeResume(sessionId, jobDescription = '', template = 'modern', controller = null) {
-  const internalController = controller || new AbortController();
-  
-  try {
-    const response = await fetchWithTimeout(
-      `${API_BASE_URL}/resumes/optimize`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          session_id: sessionId,
-          job_description: jobDescription,
-          template,
-        }),
-      },
-      internalController
-    );
-
-    if (response.status === 429) {
-      throw new ApiError('Server is busy. Please try again in a moment.', ErrorTypes.SERVER_ERROR);
-    }
-
-    if (!response.ok) {
-      await handleErrorResponse(response);
-    }
-
-    const submitResult = await response.json();
-    const jobId = submitResult?.data?.job_id;
-    if (!jobId) {
-      throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
-    }
-
-    const jobResult = await pollJobResult(jobId, internalController);
-    return { status: 'ok', data: jobResult };
-  } catch (error) {
-    console.error('Error in optimizeResume:', error);
-    throw error;
-  }
+  const data = await requestLlmResult('/resumes/optimize', {
+    session_id: sessionId,
+    job_description: jobDescription,
+    template,
+  }, controller);
+  if (typeof data.encoded_file !== 'string' || !data.encoded_file) throw invalidResponse();
+  return { status: 'ok', data };
 }

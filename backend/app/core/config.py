@@ -5,10 +5,12 @@ Uses pydantic-settings to manage environment variables and configuration
 
 from functools import lru_cache
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
 
 from dotenv import load_dotenv
+
 # Get the path to .env file (backend/.env)
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 ENV_FILE = BASE_DIR / ".env"
@@ -59,17 +61,20 @@ class Settings(BaseSettings):
     MAX_FILE_SIZE_MB: int = 5
     SESSION_EXPIRY_HOURS: int = 24
 
-    # Job queue settings (RA-82)
-    MAX_QUEUE_SIZE: int = 20
-    RESULT_TTL_SECONDS: int = 1800  # 30 minutes
+    # Entire in-request operation, including validation and provider retries.
+    # Hosting rewrites require a budget below 60s (QA uses 50s).
+    LLM_REQUEST_TIMEOUT_SECONDS: float = Field(default=240.0, gt=0, lt=300)
+    LLM_MAX_CONCURRENT_REQUESTS: int = Field(default=1, ge=1)
 
-    # RAG retrieval timeout (seconds). Stalls must not block the serial job worker.
+    # RAG retrieval timeout (seconds). Optional context must not stall requests.
     RAG_RETRIEVAL_TIMEOUT_SECONDS: float = 10.0
+
 
 @lru_cache
 def get_settings() -> Settings:
     """Get cached settings instance"""
     return Settings()
+
 
 # For backward compatibility
 settings = get_settings()

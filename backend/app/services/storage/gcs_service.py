@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 from fastapi import HTTPException, status
 from google.api_core.exceptions import NotFound
 from google.cloud import storage
+from google.cloud.storage.retry import DEFAULT_RETRY
 from google.oauth2 import service_account
 
 from app.core.config import settings
@@ -25,6 +26,11 @@ from app.core.error_templates import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Bound individual network calls and retry loops. The retry budget is checked
+# between attempts; it is not a replacement for the HTTP request deadline.
+GCS_RPC_TIMEOUT = (3.0, 10.0)  # connect/read seconds
+GCS_RETRY = DEFAULT_RETRY.with_timeout(10.0).with_delay(initial=0.5, maximum=2.0)
 
 
 def get_gcs_client() -> storage.Client:
@@ -81,7 +87,10 @@ def upload_file_to_gcs(
         
         blob.metadata = metadata
         blob.upload_from_string(
-            content, content_type=content_type or "application/octet-stream"
+            content,
+            content_type=content_type or "application/octet-stream",
+            timeout=GCS_RPC_TIMEOUT,
+            retry=GCS_RETRY,
         )
     except HTTPException:
         raise
@@ -134,13 +143,13 @@ def download_file_from_gcs(session_id: str, filename: str) -> bytes:
     
     blob = bucket.blob(object_name)
     
-    if not blob.exists():
+    if not blob.exists(timeout=GCS_RPC_TIMEOUT, retry=GCS_RETRY):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="File not found in storage",
         )
     
-    return blob.download_as_bytes()
+    return blob.download_as_bytes(timeout=GCS_RPC_TIMEOUT, retry=GCS_RETRY)
 
 
 def build_service_account_credentials() -> Optional[service_account.Credentials]:

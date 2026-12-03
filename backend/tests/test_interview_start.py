@@ -10,7 +10,6 @@ import pytest
 from app.core.config import settings
 from app.schemas.interview_schema import StartInterviewRequest
 from app.services.interview_service import start_interview
-from app.services.jobs.job_manager import QueueFullError
 from app.services.llm.exceptions import LLMResponseError
 
 
@@ -151,37 +150,26 @@ async def test_start_interview_formats_prompt_once(
     builder.build_question_generation_prompt.assert_called_once()
 
 
-@patch("app.api.routes.interviews.get_job_manager")
-@patch(
-    "app.api.routes.interviews.validate_start_interview_request",
-    new_callable=AsyncMock,
-)
-def test_start_interview_enqueues_job(mock_validate, mock_get_manager, client):
-    manager = MagicMock()
-    manager.enqueue.return_value = "interview-job-123"
-    manager.queue_depth = 1
-    mock_get_manager.return_value = manager
-
-    request_json = {
-        "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-        "job_description": "We need a Python engineer with API experience.",
-        "question_count": 5,
-    }
+@patch("app.services.interview_service.get_llm_service")
+@patch("app.services.interview_service.get_resume_content", new_callable=AsyncMock)
+def test_start_interview_returns_questions(mock_content, mock_llm, client):
+    mock_content.return_value = MOCK_RESUME_TEXT
+    mock_llm.return_value = _mock_llm_service(MOCK_QUESTION_JSON)
     response = client.post(
         f"{settings.API_PREFIX}/interviews/start",
-        json=request_json,
+        json={
+            "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+            "job_description": "We need a Python engineer with API experience.",
+            "question_count": 5,
+        },
     )
-
-    assert response.status_code == 202
-    assert response.json()["data"] == {
-        "job_id": "interview-job-123",
-        "job_type": "interview_start",
-        "status": "pending",
-        "queue_depth": 1,
-    }
-    mock_validate.assert_awaited_once()
-    manager.enqueue.assert_called_once()
-    assert manager.enqueue.call_args.args[0] == "interview_start"
+    assert response.status_code == 200
+    assert response.json()["code"] == 200
+    assert response.json()["data"]["interview_id"].startswith("mock-")
+    assert len(response.json()["data"]["questions"]) == 5
+    assert response.json()["data"]["questions"][0]["id"] == "q1"
+    mock_content.assert_awaited_once()
+    mock_llm.return_value.generate_text.assert_awaited_once()
 
 
 @patch("app.services.interview_service.get_resume_content", new_callable=AsyncMock)
@@ -279,31 +267,3 @@ async def test_start_interview_missing_evidence_fails_job_execution(
     )
     with pytest.raises(LLMResponseError):
         await start_interview(request)
-
-
-@patch("app.api.routes.interviews.get_job_manager")
-@patch(
-    "app.api.routes.interviews.validate_start_interview_request",
-    new_callable=AsyncMock,
-)
-def test_start_interview_returns_429_when_queue_is_full(
-    mock_validate,
-    mock_get_manager,
-    client,
-):
-    manager = MagicMock()
-    manager.enqueue.side_effect = QueueFullError("full")
-    mock_get_manager.return_value = manager
-
-    response = client.post(
-        f"{settings.API_PREFIX}/interviews/start",
-        json={
-            "session_id": "7c9e6679-7425-40de-944b-e07fc1f90ae7",
-            "job_description": "We need a Python engineer with API experience.",
-            "question_count": 5,
-        },
-    )
-
-    assert response.status_code == 429
-    assert response.json()["detail"] == "Queue is full. Please retry later."
-    mock_validate.assert_awaited_once()

@@ -1,14 +1,12 @@
-"""
-Tests for Optimize Resume Endpoint (RA-45, RA-46, RA-47)
+"""Optimize returns a completed, downloadable PDF in the active request."""
 
-Updated for RA-82: /optimize now enqueues an async job and returns 202 + job_id
-instead of blocking on LLM and returning the PDF directly.
-"""
+import base64
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import pytest
 
 from app.core.config import settings
-
 
 MOCK_RESUME_TEXT = """# John Doe
 Email: john@example.com
@@ -19,59 +17,27 @@ Software Engineer at Tech Corp (2020-2024)
 """
 
 
-@patch("app.api.routes.resumes.get_job_manager")
-@patch("app.api.routes.resumes.get_resume_content", new_callable=AsyncMock)
-def test_optimize_resume_without_jd(mock_get_content, mock_get_manager, client):
-    """RA-45/RA-82: Test optimize without job description enqueues job and returns 202"""
-    mock_get_content.return_value = MOCK_RESUME_TEXT
-
-    mock_manager = MagicMock()
-    mock_manager.enqueue.return_value = "test-job-id-123"
-    mock_manager.queue_depth = 0
-    mock_get_manager.return_value = mock_manager
-
+@pytest.mark.parametrize("job_description", [None, "Senior Software Engineer position"])
+@patch("app.services.request_executor.get_llm_service")
+@patch("app.services.request_executor.get_resume_content", new_callable=AsyncMock)
+def test_optimize_returns_pdf(mock_content, mock_llm, client, job_description):
+    mock_content.return_value = MOCK_RESUME_TEXT
+    mock_llm.return_value.optimize_resume = AsyncMock(
+        return_value=SimpleNamespace(optimized_content=MOCK_RESUME_TEXT)
+    )
     response = client.post(
         f"{settings.API_PREFIX}/resumes/optimize",
-        json={"session_id": "test-session-123"},
+        json={"session_id": "test-session-123", "job_description": job_description},
     )
 
-    assert response.status_code == 202
+    assert response.status_code == 200
     data = response.json()
-
-    assert data["code"] == 202
+    assert data["code"] == 200
     assert data["status"] == "ok"
-    assert data["data"]["job_id"] == "test-job-id-123"
-    assert data["data"]["job_type"] == "optimize"
-    assert data["data"]["status"] == "pending"
-
-
-@patch("app.api.routes.resumes.get_job_manager")
-@patch("app.api.routes.resumes.get_resume_content", new_callable=AsyncMock)
-def test_optimize_resume_with_jd(mock_get_content, mock_get_manager, client):
-    """RA-46/RA-82: Test optimize with job description enqueues job and returns 202"""
-    mock_get_content.return_value = MOCK_RESUME_TEXT
-
-    mock_manager = MagicMock()
-    mock_manager.enqueue.return_value = "test-job-id-456"
-    mock_manager.queue_depth = 1
-    mock_get_manager.return_value = mock_manager
-
-    response = client.post(
-        f"{settings.API_PREFIX}/resumes/optimize",
-        json={
-            "session_id": "test-session-456",
-            "job_description": "Senior Software Engineer position",
-        },
-    )
-
-    assert response.status_code == 202
-    data = response.json()
-
-    assert data["code"] == 202
-    assert data["status"] == "ok"
-    assert data["data"]["job_id"] == "test-job-id-456"
-    assert data["data"]["job_type"] == "optimize"
-    assert data["data"]["queue_depth"] == 1
+    assert base64.b64decode(data["data"]["encoded_file"]).startswith(b"%PDF-")
+    assert "job_id" not in data["data"]
+    mock_content.assert_awaited_once_with("test-session-123")
+    mock_llm.return_value.optimize_resume.assert_awaited_once()
 
 
 def test_optimize_resume_missing_session_id(client):

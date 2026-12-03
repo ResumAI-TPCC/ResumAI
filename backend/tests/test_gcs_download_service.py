@@ -5,7 +5,15 @@ Tests the functionality of downloading resume files from GCS
 and parsing their content for further processing.
 """
 
+import asyncio
+import threading
+import time
+from unittest.mock import MagicMock, patch
+
 import pytest
+
+from app.services.resume_service import get_resume_content
+from app.services.storage.gcs_service import download_file_from_gcs
 
 
 # Mock classes for GCS client
@@ -212,3 +220,92 @@ class TestDownloadServiceHelpers:
                 "txt": "text/plain",
             }
             assert content_types.get(ext) == expected_type
+
+
+class TestResumeContentRequestBudget:
+    session_id = "12345678-1234-1234-1234-123456789abc"
+
+    @pytest.mark.asyncio
+    async def test_gcs_iterator_and_download_stay_off_the_event_loop(self):
+        event_loop_thread = threading.get_ident()
+        call_threads = []
+        blob = MagicMock(name="resume_blob")
+        blob.name = "resumes/session/resume.txt"
+
+        def download(**kwargs):
+            call_threads.append(threading.get_ident())
+            assert 0 < kwargs["timeout"][0] <= 10
+            assert 0 < kwargs["timeout"][1] <= 30
+            assert 0 < kwargs["retry"]._timeout < 60
+            return b"Jane Doe\nEngineer"
+
+        blob.download_as_bytes.side_effect = download
+        client = MagicMock()
+
+        def lazy_listing(_bucket, **kwargs):
+            # This body runs during iteration, exactly as a GCS page iterator does.
+            call_threads.append(threading.get_ident())
+            assert kwargs["max_results"] == 1
+            assert 0 < kwargs["timeout"][0] <= 10
+            assert 0 < kwargs["timeout"][1] <= 30
+            assert 0 < kwargs["retry"]._timeout < 60
+            yield blob
+
+        client.list_blobs.side_effect = lazy_listing
+
+        def create_client():
+            call_threads.append(threading.get_ident())
+            return client
+
+        with patch("app.services.resume_service.get_gcs_client", side_effect=create_client):
+            assert await get_resume_content(self.session_id) == "Jane Doe\nEngineer"
+
+        assert len(call_threads) == 3
+        assert all(thread_id != event_loop_thread for thread_id in call_threads)
+
+    @pytest.mark.asyncio
+    async def test_request_timeout_can_interrupt_waiting_for_gcs_listing(self):
+        release = threading.Event()
+        finished = threading.Event()
+        client = MagicMock()
+
+        def stalled_listing(*_args, **_kwargs):
+            try:
+                release.wait(timeout=0.5)
+                yield MagicMock(name="unused_blob")
+            finally:
+                finished.set()
+
+        client.list_blobs.side_effect = stalled_listing
+        with patch("app.services.resume_service.get_gcs_client", return_value=client):
+            started = time.monotonic()
+            try:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(get_resume_content(self.session_id), timeout=0.03)
+                assert time.monotonic() - started < 0.3
+            finally:
+                release.set()
+                assert await asyncio.to_thread(finished.wait, 0.5)
+
+    @pytest.mark.asyncio
+    async def test_missing_session_still_returns_not_found(self):
+        from fastapi import HTTPException
+
+        client = MagicMock()
+        client.list_blobs.return_value = iter(())
+        with patch("app.services.resume_service.get_gcs_client", return_value=client):
+            with pytest.raises(HTTPException) as exc_info:
+                await get_resume_content(self.session_id)
+        assert exc_info.value.status_code == 404
+
+    def test_direct_download_applies_finite_budgets(self):
+        client = MagicMock()
+        blob = client.bucket.return_value.blob.return_value
+        blob.exists.return_value = True
+        blob.download_as_bytes.return_value = b"resume"
+        with patch("app.services.storage.gcs_service.get_gcs_client", return_value=client):
+            assert download_file_from_gcs(self.session_id, "resume.txt") == b"resume"
+        for method in (blob.exists, blob.download_as_bytes):
+            assert 0 < method.call_args.kwargs["timeout"][0] <= 10
+            assert 0 < method.call_args.kwargs["timeout"][1] <= 30
+            assert 0 < method.call_args.kwargs["retry"]._timeout < 60

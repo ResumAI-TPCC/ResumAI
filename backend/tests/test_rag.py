@@ -2,13 +2,16 @@
 Tests for the resume RAG knowledge base and analyze job integration.
 """
 
+import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.services.jobs.job_manager import Job, JobManager
+from app.services.request_executor import RequestExecutor
 from app.services.prompt.builder import PromptBuilder
 from app.services.rag.embedder import (
     DOCUMENT_TASK_TYPE,
@@ -85,6 +88,33 @@ class TestGeminiEmbedder:
 
         with pytest.raises(ValueError, match="empty"):
             embedder.embed(" ")
+
+    def test_locked_sdk_forwards_finite_rpc_timeout_and_disables_retries(self):
+        """Exercise real LangChain methods, not just our adapter's call shape."""
+        from google.ai.generativelanguage_v1beta.types import TaskType
+
+        rpc = MagicMock()
+        rpc.embed_content.return_value = SimpleNamespace(
+            embedding=SimpleNamespace(values=[0.1, 0.2])
+        )
+        rpc.batch_embed_contents.return_value = SimpleNamespace(
+            embeddings=[SimpleNamespace(values=[0.3, 0.4])]
+        )
+        with patch(
+            "langchain_google_genai.embeddings.build_generative_service",
+            return_value=rpc,
+        ):
+            embedder = GeminiEmbedder(api_key="test-key", model="test-embedding")
+            assert embedder.embed("  resume text  ") == [0.1, 0.2]
+            assert embedder.embed_batch(["guidance text"]) == [[0.3, 0.4]]
+
+        query_request = rpc.embed_content.call_args.args[0]
+        assert query_request.task_type == TaskType.RETRIEVAL_QUERY
+        batch_request = rpc.batch_embed_contents.call_args.args[0]
+        assert batch_request.requests[0].task_type == TaskType.RETRIEVAL_DOCUMENT
+        for method in (rpc.embed_content, rpc.batch_embed_contents):
+            assert 0 < method.call_args.kwargs["timeout"] <= 5
+            assert method.call_args.kwargs["retry"] is None
 
 
 class TestKnowledgeBase:
@@ -237,15 +267,47 @@ class TestRetriever:
             assert await retrieve("resume text") == []
 
     @pytest.mark.asyncio
-    async def test_retrieve_times_out_without_blocking_forever(self):
-        def slow_retrieve(*_args, **_kwargs):
-            import time
+    @pytest.mark.parametrize("cancel_request", [False, True])
+    async def test_timeout_or_cancel_keeps_slot_until_thread_actually_finishes(
+        self, cancel_request
+    ):
+        """Repeated requests cannot pile up workers after abandoning a timeout."""
+        entered = threading.Event()
+        release = threading.Event()
+        slot = threading.BoundedSemaphore(1)
 
-            time.sleep(1.0)
+        def slow_retrieve(*_args, **_kwargs):
+            entered.set()
+            release.wait(timeout=1.0)
             return ["should not return"]
 
-        with patch("app.services.rag.retriever._sync_retrieve", side_effect=slow_retrieve):
-            assert await retrieve("resume text", timeout_seconds=0.05) == []
+        with ThreadPoolExecutor(max_workers=1) as executor, \
+             patch("app.services.rag.retriever._retrieval_executor", executor), \
+             patch("app.services.rag.retriever._retrieval_slot", slot), \
+             patch("app.services.rag.retriever._sync_retrieve", side_effect=slow_retrieve) as worker:
+            try:
+                request = asyncio.create_task(
+                    retrieve("resume text", timeout_seconds=1.0 if cancel_request else 0.05)
+                )
+                assert await asyncio.to_thread(entered.wait, 0.5)
+                if cancel_request:
+                    request.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await request
+                else:
+                    assert await request == []
+
+                for _ in range(3):
+                    assert await retrieve("another request") == []
+                assert worker.call_count == 1
+            finally:
+                release.set()
+
+            # Wait for the worker's completion callback, then verify recovery.
+            assert await asyncio.to_thread(slot.acquire, timeout=0.5)
+            slot.release()
+            worker.side_effect = lambda *_args, **_kwargs: ["recovered context"]
+            assert await retrieve("resume text") == ["recovered context"]
 
 
 class TestPromptBuilderRagIntegration:
@@ -274,7 +336,7 @@ class TestPromptBuilderRagIntegration:
 
 
 @pytest.mark.asyncio
-async def test_execute_analyze_job_passes_retrieved_context_to_prompt_builder():
+async def test_execute_analyze_request_passes_retrieved_context_to_prompt_builder():
     llm = MagicMock()
     llm.analyze_resume = AsyncMock(
         return_value=SimpleNamespace(
@@ -291,12 +353,8 @@ async def test_execute_analyze_job_passes_retrieved_context_to_prompt_builder():
     )
 
     builder = PromptBuilder()
-    job = Job(
-        job_id="job-1",
-        job_type="analyze",
-        payload=SimpleNamespace(session_id="session-123"),
-    )
-    job_manager = JobManager(max_queue_size=1)
+    payload = SimpleNamespace(session_id="session-123")
+    executor = RequestExecutor()
 
     with (
         patch(
@@ -304,22 +362,20 @@ async def test_execute_analyze_job_passes_retrieved_context_to_prompt_builder():
             new=AsyncMock(return_value=["RAG context"]),
         ),
         patch(
-            "app.services.validators.content_moderator.get_content_moderator",
+            "app.services.request_executor.get_content_moderator",
         ) as moderator_factory,
         patch.object(
             builder,
             "build_analyze_prompt",
             wraps=builder.build_analyze_prompt,
         ) as build_prompt,
+        patch("app.services.request_executor.get_llm_service", return_value=llm),
+        patch("app.services.request_executor.get_prompt_builder", return_value=builder),
+        patch("app.services.request_executor.get_resume_content", new=AsyncMock(return_value="Resume text")),
     ):
         moderator_factory.return_value.check_input.return_value = (True, None)
 
-        result = await job_manager._execute_job(
-            job,
-            lambda: llm,
-            lambda: builder,
-            AsyncMock(return_value="Resume text"),
-        )
+        result = await executor.execute("analyze", payload)
 
     assert result["suggestions"][0]["title"] == "Add metrics"
     build_prompt.assert_called_once_with(

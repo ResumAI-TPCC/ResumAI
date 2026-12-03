@@ -8,11 +8,11 @@ on:
         required: true
         default: ''
       deploy_backend:
-        description: 'Deploy backend (true/false)'
+        description: 'Deploy backend (backend-only requires a compatible frontend already live)'
         required: false
         default: 'true'
       deploy_frontend:
-        description: 'Deploy frontend (true/false)'
+        description: 'Deploy frontend before backend when both are selected (true/false)'
         required: false
         default: 'true'
 
@@ -64,8 +64,17 @@ jobs:
 
   deploy-backend:
     name: Deploy Backend to Cloud Run (prod)
-    needs: [validate-branch, verify-wif]
-    if: ${{ github.event.inputs.deploy_backend == 'true' }}
+    needs: [validate-branch, verify-wif, deploy-frontend]
+    # A frontend that accepts both legacy 202 and synchronous 200 responses must
+    # be live before changing the API. Allow an intentional backend-only release
+    # when that compatible frontend is already deployed.
+    if: >-
+      ${{ !cancelled() && github.event.inputs.deploy_backend == 'true' &&
+          needs.validate-branch.result == 'success' &&
+          needs.verify-wif.result == 'success' &&
+          (needs.deploy-frontend.result == 'success' ||
+           (github.event.inputs.deploy_frontend != 'true' &&
+            needs.deploy-frontend.result == 'skipped')) }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -108,9 +117,13 @@ jobs:
           APP_VERSION: ${{ github.event.inputs.version }}
         run: |
           gcloud run deploy prod-service \
-            --min-instances=1 \
+            --scaling=auto \
+            --min=0 \
+            --min-instances=0 \
+            --max=1 \
             --max-instances=1 \
-            --no-cpu-throttling \
+            --cpu-throttling \
+            --timeout=300s \
             --image gcr.io/${{ secrets.PROD_GCP_PROJECT_ID }}/backend-prod:${{ github.sha }} \
             --region asia-southeast1 \
             --platform managed \
@@ -119,10 +132,11 @@ jobs:
             --allow-unauthenticated \
             --update-env-vars "LLM_PROVIDER=$LLM_PROVIDER" \
             --update-env-vars "GEMINI_MODEL=$GEMINI_MODEL" \
+            --update-env-vars "LLM_REQUEST_TIMEOUT_SECONDS=240" \
             --update-env-vars "GCP_PROJECT_ID=$GCP_PROJECT_ID" \
             --update-env-vars "GCS_BUCKET_NAME=$GCS_BUCKET_NAME" \
             --update-env-vars "GCS_OBJECT_PREFIX=$GCS_OBJECT_PREFIX" \
-            --update-env-vars "ALLOWED_ORIGINS=$ALLOWED_ORIGINS" \
+            --update-env-vars "^|^ALLOWED_ORIGINS=$ALLOWED_ORIGINS" \
             --update-env-vars "APP_VERSION=$APP_VERSION" \
             --update-secrets "GEMINI_API_KEY=${PROD_GEMINI_SECRET}:latest"
 
@@ -146,6 +160,24 @@ jobs:
           workload_identity_provider: ${{ env.PROD_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ env.PROD_DEPLOY_SERVICE_ACCOUNT }}
 
+      - name: 'Set up Cloud SDK'
+        uses: 'google-github-actions/setup-gcloud@v2'
+
+      - name: Resolve direct Cloud Run API URL
+        id: api
+        run: |
+          # Use the existing service URL so the compatible frontend can ship
+          # first, without Firebase Hosting's 60-second rewrite timeout.
+          service_url="$(gcloud run services describe prod-service \
+            --project=resumai-platform \
+            --region=asia-southeast1 \
+            --format='value(status.url)')"
+          case "${service_url}" in
+            https://*.run.app) ;;
+            *) echo "Cloud Run did not return a valid service URL"; exit 1 ;;
+          esac
+          echo "base_url=${service_url%/}/api" >> "${GITHUB_OUTPUT}"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -159,7 +191,7 @@ jobs:
         working-directory: frontend
         run: npm run build
         env:
-          VITE_API_BASE_URL: ${{ secrets.PROD_VITE_API_BASE_URL }}
+          VITE_API_BASE_URL: ${{ steps.api.outputs.base_url }}
           VITE_APP_VERSION: ${{ github.event.inputs.version }}
 
       - name: Deploy to Firebase Hosting

@@ -98,8 +98,10 @@ class FakeBlob:
         self.bucket = bucket
         self.metadata = {}
 
-    def upload_from_string(self, content, content_type=None):
+    def upload_from_string(self, content, content_type=None, *, timeout, retry):
         self.bucket.blobs[self.name] = content
+        self.bucket.last_upload_timeout = timeout
+        self.bucket.last_upload_retry = retry
 
 
 class FakeClient:
@@ -138,6 +140,9 @@ def test_resume_upload_success_pdf():
         assert "storage_path" not in res["data"]
         assert fake_client.bucket_name == "test-bucket"
         assert fake_client.bucket_obj.blobs
+        assert 0 < fake_client.bucket_obj.last_upload_timeout[0] <= 10
+        assert 0 < fake_client.bucket_obj.last_upload_timeout[1] <= 30
+        assert 0 < fake_client.bucket_obj.last_upload_retry._timeout < 60
 
 
 def test_resume_upload_success_docx():
@@ -191,7 +196,7 @@ class _FailingBlob(FakeBlob):
         super().__init__(name, bucket)
         self._error = error
 
-    def upload_from_string(self, content, content_type=None):
+    def upload_from_string(self, content, content_type=None, *, timeout, retry):
         raise self._error
 
 
