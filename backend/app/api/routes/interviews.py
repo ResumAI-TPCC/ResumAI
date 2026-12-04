@@ -18,7 +18,7 @@ from app.services.interview_service import (
     validate_interview_answer_request,
     validate_start_interview_request,
 )
-from app.services.jobs.job_manager import QueueFullError, get_job_manager
+from app.services.jobs.job_manager import QueueFullError, get_job_manager, submit_job
 
 router = APIRouter()
 
@@ -30,9 +30,9 @@ def _queue_full_response() -> HTTPException:
     )
 
 
-def _submit_job(job_type: str, request) -> JobSubmitResponse:
+async def _submit_job(job_type: str, request) -> JobSubmitResponse:
     job_manager = get_job_manager()
-    job_id = job_manager.enqueue(job_type, request)
+    job_id = await submit_job(job_manager, job_type, request)
     return JobSubmitResponse(
         code=202,
         status="ok",
@@ -56,7 +56,7 @@ async def start_mock_interview(request: StartInterviewRequest):
     """
     try:
         await validate_start_interview_request(request)
-        return _submit_job("interview_start", request)
+        return await _submit_job("interview_start", request)
     except HTTPException:
         raise
     except QueueFullError:
@@ -79,7 +79,7 @@ async def evaluate_mock_interview_answer(request: EvaluateAnswerRequest):
     """
     try:
         await validate_interview_answer_request(request)
-        return _submit_job("interview_answer", request)
+        return await _submit_job("interview_answer", request)
     except HTTPException:
         raise
     except QueueFullError:
