@@ -134,3 +134,10 @@ LLM work runs on a single background worker. The queue and results live in proce
 | `core/`       | Application configuration, common dependencies        |
 | `schemas/`    | Pydantic request/response schema definitions          |
 | `services/`   | Business logic, external service integrations         |
+Set JOB_RESULTS_BUCKET to a dedicated private GCS bucket to share job snapshots
+across instances. Grant the runtime object read/create/delete permissions there.
+Configure lifecycle deletion at age one day and disable versioning and soft delete
+for these temporary results. The API enforces RESULT_TTL_SECONDS from submission
+independently of physical deletion. Unset the variable for local in-memory use.
+The work queue is still local. Interrupted jobs are not replayed and may remain
+pending or processing until expiry.

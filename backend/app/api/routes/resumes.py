@@ -25,7 +25,7 @@ from app.schemas.resume_schema import (
 )
 from app.services.resume_service import get_resume_content, upload_resume_to_gcs
 from app.services.validators.content_moderator import get_content_moderator
-from app.services.jobs.job_manager import get_job_manager, QueueFullError
+from app.services.jobs.job_manager import QueueFullError, get_job_manager, submit_job
 from app.core.error_templates import (
     RESUME_EMPTY_CONTENT,
     CONTENT_MODERATION_INPUT_BLOCKED,
@@ -88,7 +88,7 @@ async def analyze_resume(request: ResumeAnalyzeRequest):
 
         # 3. Enqueue — fast, non-blocking
         job_manager = get_job_manager()
-        job_id = job_manager.enqueue("analyze", request)
+        job_id = await submit_job(job_manager, "analyze", request)
 
         return JobSubmitResponse(
             code=202,
@@ -161,7 +161,7 @@ async def match_resume(request: ResumeMatchRequest):
 
         # 4. Enqueue
         job_manager = get_job_manager()
-        job_id = job_manager.enqueue("match", request)
+        job_id = await submit_job(job_manager, "match", request)
 
         return JobSubmitResponse(
             code=202,
@@ -223,7 +223,7 @@ async def optimize_resume(request: ResumeOptimizeRequest):
 
         # 3. Enqueue
         job_manager = get_job_manager()
-        job_id = job_manager.enqueue("optimize", request)
+        job_id = await submit_job(job_manager, "optimize", request)
 
         return JobSubmitResponse(
             code=202,

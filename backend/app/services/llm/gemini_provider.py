@@ -216,9 +216,25 @@ class GeminiProvider(BaseLLMProvider):
             raise LLMAuthenticationError("Gemini API key not configured")
         try:
             response = await self._text_llm.ainvoke(messages)
-            content: str = response.content
+            content = _visible_text(response.content)
             logger.debug("%s: received %s chars", operation, len(content))
             return LLMResponse(content=content, model=settings.GEMINI_MODEL)
         except Exception as exc:
             logger.error("Gemini %s error: %s", operation, exc)
             raise _map_exception(exc)
+
+
+def _visible_text(content) -> str:
+    """Join visible Gemini chunks before moderation and JSON/Markdown parsing."""
+    parts = []
+    for block in content if isinstance(content, list) else [content]:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text" and not block.get("thought"):
+            if not isinstance(block.get("text"), str):
+                raise ValueError("Malformed Gemini text block")
+            parts.append(block["text"])
+    text = "".join(parts)
+    if not text.strip():
+        raise ValueError("Gemini returned no visible text")
+    return text
