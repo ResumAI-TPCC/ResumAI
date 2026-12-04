@@ -107,8 +107,11 @@ jobs:
           GCS_OBJECT_PREFIX: ${{ secrets.PROD_GCS_OBJECT_PREFIX }}
           APP_VERSION: ${{ github.event.inputs.version }}
         run: |
+          # Allow idle scale-to-zero while retaining CPU for the async worker.
           gcloud run deploy prod-service \
-            --min-instances=1 \
+            --scaling=auto \
+            --min=0 \
+            --min-instances=0 \
             --max-instances=1 \
             --no-cpu-throttling \
             --image gcr.io/${{ secrets.PROD_GCP_PROJECT_ID }}/backend-prod:${{ github.sha }} \
