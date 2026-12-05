@@ -3,6 +3,15 @@ name: Production CD
 on:
   workflow_dispatch:
     inputs:
+      min_instances:
+        description: 'Use 1 for initial rollout or rollback'
+        type: choice
+        options: ['1', '0']
+        default: '1'
+      recovery_verified:
+        description: 'Production cross-instance lookup and retry verified at min=1'
+        type: boolean
+        default: false
       version:
         description: 'Release tag'
         required: true
@@ -93,6 +102,7 @@ jobs:
           gcloud auth configure-docker gcr.io --quiet
 
       - name: 'Build and Push Container'
+        if: inputs.min_instances == '1'
         run: |
           docker build -t gcr.io/${{ secrets.PROD_GCP_PROJECT_ID }}/backend-prod:${{ github.sha }} -f Dockerfile .
           docker push gcr.io/${{ secrets.PROD_GCP_PROJECT_ID }}/backend-prod:${{ github.sha }}
@@ -106,12 +116,36 @@ jobs:
           GCS_BUCKET_NAME: ${{ secrets.PROD_GCS_BUCKET_NAME }}
           GCS_OBJECT_PREFIX: ${{ secrets.PROD_GCS_OBJECT_PREFIX }}
           APP_VERSION: ${{ github.event.inputs.version }}
+          MIN: ${{ inputs.min_instances }}
+          VERIFIED: ${{ inputs.recovery_verified }}
         run: |
-          # Allow idle scale-to-zero while retaining CPU for the async worker.
+          BUCKET=resumai-platform-prod-job-results
+          [[ "$MIN" == 0 || "$MIN" == 1 ]] || exit 1
+          gcloud storage buckets describe "gs://$BUCKET" --raw --format=json |
+            jq -e '.projectNumber == "367288272676" and
+              .iamConfiguration.publicAccessPrevention == "enforced" and
+              .iamConfiguration.uniformBucketLevelAccess.enabled and
+              (.versioning.enabled != true) and
+              ((.softDeletePolicy.retentionDurationSeconds // "0" | tonumber) == 0) and
+              any(.lifecycle.rule[]; .action.type == "Delete" and .condition == {"age":1})' >/dev/null
+          if [[ "$MIN" == 0 ]]; then
+            [[ "$VERIFIED" == true ]] || exit 1
+            gcloud run services describe prod-service --project="$GCP_PROJECT_ID" --region=asia-southeast1 --format=json |
+              jq -e --arg bucket "$BUCKET" --arg image "gcr.io/$GCP_PROJECT_ID/backend-prod:$GITHUB_SHA" '
+                .spec.template.spec.containers[0].image == $image and
+                .status.latestReadyRevisionName == .status.latestCreatedRevisionName and
+                (.status.traffic[0].percent == 100 and .status.traffic[0].revisionName == .status.latestReadyRevisionName) and
+                any(.spec.template.spec.containers[0].env[]; .name == "JOB_RESULTS_BUCKET" and .value == $bucket)' >/dev/null
+            gcloud run services update prod-service --project="$GCP_PROJECT_ID" \
+              --region=asia-southeast1 --min=0 --min-instances=0
+            exit 0
+          fi
           gcloud run deploy prod-service \
+            --project "$GCP_PROJECT_ID" \
+            --update-env-vars "JOB_RESULTS_BUCKET=$BUCKET" \
             --scaling=auto \
-            --min=0 \
-            --min-instances=0 \
+            --min="$MIN" \
+            --min-instances="$MIN" \
             --max-instances=1 \
             --no-cpu-throttling \
             --image gcr.io/${{ secrets.PROD_GCP_PROJECT_ID }}/backend-prod:${{ github.sha }} \
@@ -132,7 +166,7 @@ jobs:
   deploy-frontend:
     name: Deploy Frontend to Firebase (prod)
     needs: [validate-branch, verify-wif]
-    if: ${{ github.event.inputs.deploy_frontend == 'true' }}
+    if: ${{ github.event.inputs.deploy_frontend == 'true' && inputs.min_instances == '1' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
