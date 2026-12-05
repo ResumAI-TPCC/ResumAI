@@ -1,3 +1,4 @@
+import { recoverJob } from './jobRecovery'
 import {
   DEFAULT_QUESTION_COUNT,
   REPORT_ACTION_LIBRARY,
@@ -155,7 +156,7 @@ export async function startInterview(payload) {
     throw new Error('Invalid mock interview submission response from server.')
   }
 
-  const data = await pollJobResult(jobId)
+  const data = await recoverJob(pollJobResult, jobId, `${API_BASE_URL}/interviews/start`, requestBody)
   const interviewId = data?.interview_id
   const questions = Array.isArray(data?.questions)
     ? data.questions.map(normalizeBackendQuestion)
@@ -231,7 +232,7 @@ export async function submitInterviewAnswer(payload) {
   }
 
   const feedback = normalizeAnswerFeedback(
-    await pollJobResult(jobId),
+    await recoverJob(pollJobResult, jobId, `${API_BASE_URL}/interviews/answer`, requestBody),
     payload.question_id
   )
 

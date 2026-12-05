@@ -139,5 +139,26 @@ across instances. Grant the runtime object read/create/delete permissions there.
 Configure lifecycle deletion at age one day and disable versioning and soft delete
 for these temporary results. The API enforces RESULT_TTL_SECONDS from submission
 independently of physical deletion. Unset the variable for local in-memory use.
-The work queue is still local. Interrupted jobs are not replayed and may remain
-pending or processing until expiry.
+The queue stays local. Shared jobs have a ten-minute execution budget including
+queue time. On cancellation the active worker records an interruption. After
+abrupt termination the first poll past the deadline fences the old snapshot.
+The user may explicitly retry within the original TTL. Duplicate retries of
+the same parent share a job ID. External model calls may still incur charges
+if interrupted after dispatch. Closing the page loses the retry prompt.
+
+## Staged production rollout
+
+1. Provision `resumai-platform-prod-job-results` in `asia-southeast1` with
+   uniform access, enforced public access prevention, no soft delete or
+   versioning and lifecycle deletion at age one day. Limit object access to
+   the production runtime and approved administrators. The deploy identity
+   needs bucket metadata read access. Check inherited IAM grants separately.
+2. Release backend and frontend with both minimums at 1. Verify all five jobs,
+   repeat lookup after an instance change and check interrupted-job recovery.
+   Pre-rollout jobs held only in memory cannot migrate. Drain work before release.
+3. Only after verification, deploy the same release with min_instances set
+   to 0 and recovery_verified enabled. Watch failed jobs, early 404s, latency,
+   CPU allocation and billing over the next day.
+4. To roll back scaling, redeploy with min_instances set to 1. In an emergency
+   run `gcloud run services update prod-service --project=resumai-platform --region=asia-southeast1 --min=1 --min-instances=1`.
+   Keep the bucket binding and verify traffic and both minimums.
