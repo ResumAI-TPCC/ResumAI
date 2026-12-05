@@ -35,6 +35,7 @@ class InterviewQuestion(BaseModel):
 
 class StartInterviewRequest(BaseModel):
     """Request body for starting a mock interview."""
+    retry_of: Optional[str] = None
 
     session_id: str
     job_description: str
@@ -95,6 +96,7 @@ class ScoringBreakdown(BaseModel):
 
 class EvaluateAnswerRequest(BaseModel):
     """Request body for evaluating one mock interview answer."""
+    retry_of: Optional[str] = None
 
     interview_id: str
     session_id: str

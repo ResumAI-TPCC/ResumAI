@@ -21,6 +21,8 @@ Design decisions:
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import uuid
 from dataclasses import dataclass
@@ -28,6 +30,7 @@ from functools import lru_cache
 from typing import Any
 
 from fastapi import HTTPException
+from google.api_core.exceptions import PreconditionFailed
 
 from app.core.config import settings
 from app.core.error_templates import (
@@ -113,8 +116,27 @@ class JobManager:
     async def submit_shared(self, job_type: str, payload: Any) -> str:
         # Serialize admission while persisting pending state outside the event loop.
         async with self._submit_lock:
+            fields = payload.model_dump(mode="json", exclude={"retry_of"})
+            digest = hashlib.sha256(json.dumps([job_type, fields], sort_keys=True).encode()).hexdigest()
+            store = self._result_manager
+            child = None
+            if payload.retry_of is not None:
+                parent = await asyncio.to_thread(store.get, payload.retry_of)
+                if (not parent or parent.get("error_code") != "JOB_INTERRUPTED"
+                        or parent.get("fingerprint") != digest):
+                    raise HTTPException(409, "Job is not eligible for retry.")
+                child = str(uuid.uuid5(uuid.UUID(payload.retry_of), "retry"))
+                if await asyncio.to_thread(store.get, child):
+                    return child
             job = self._prepare(job_type, payload)
-            await asyncio.to_thread(self._result_manager.create, job.job_id, job_type)
+            if child:
+                job.job_id = child
+            try:
+                await asyncio.to_thread(store.create, job.job_id, job_type, digest)
+            except PreconditionFailed:
+                if child and await asyncio.to_thread(store.get, child):
+                    return child
+                raise
             self._queue.put_nowait(job)
             return job.job_id
 
@@ -181,11 +203,20 @@ class JobManager:
                 logger.info(f"Worker picked up job: {job.job_id} ({job.job_type})")
                 try:
                     await asyncio.to_thread(self._result_manager.set_processing, job.job_id)
-                    result = await self._execute_job(
+                    limit = (self._result_manager.remaining(job.job_id)
+                             if settings.JOB_RESULTS_BUCKET else None)
+                    result = await asyncio.wait_for(self._execute_job(
                         job, get_llm_service, get_prompt_builder, get_resume_content
-                    )
+                    ), timeout=limit)
                     await asyncio.to_thread(self._result_manager.set_completed, job.job_id, result)
+                except asyncio.CancelledError:
+                    if settings.JOB_RESULTS_BUCKET:
+                        await asyncio.to_thread(self._result_manager.interrupt, job.job_id)
+                    raise
                 except Exception as exc:
+                    if settings.JOB_RESULTS_BUCKET and isinstance(exc, (TimeoutError, PreconditionFailed)):
+                        await asyncio.to_thread(self._result_manager.interrupt, job.job_id)
+                        continue
                     logger.error(f"Job {job.job_id} failed: {exc}", exc_info=True)
                     await asyncio.to_thread(
                         self._result_manager.set_failed,
@@ -353,6 +384,8 @@ class JobManager:
 async def submit_job(manager, job_type, payload):
     if settings.JOB_RESULTS_BUCKET:
         return await manager.submit_shared(job_type, payload)
+    if getattr(payload, "retry_of", None) is not None:
+        raise HTTPException(409, "Shared job recovery is disabled.")
     return manager.enqueue(job_type, payload)
 
 

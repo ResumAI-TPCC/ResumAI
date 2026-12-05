@@ -90,6 +90,7 @@ class ResumeUploadResponse(BaseModel):
 
 class ResumeAnalyzeRequest(BaseModel):
     """Request schema for resume analysis (Design Doc 4.2.2)"""
+    retry_of: Optional[str] = None
     session_id: str
 
 
@@ -109,6 +110,7 @@ class ResumeAnalyzeResponse(BaseModel):
 
 class ResumeMatchRequest(BaseModel):
     """Request schema for resume matching (Design Doc 4.2.3)"""
+    retry_of: Optional[str] = None
     session_id: str
     job_description: str
     job_title: Optional[str] = None
@@ -133,6 +135,7 @@ class ResumeMatchResponse(BaseModel):
 
 class ResumeOptimizeRequest(BaseModel):
     """Request schema for resume optimization (Design Doc 4.2.4)"""
+    retry_of: Optional[str] = None
     session_id: str
     job_description: Optional[str] = None
     template: str = "modern"
@@ -169,6 +172,7 @@ class JobSubmitResponse(BaseModel):
 
 class JobStatusData(BaseModel):
     """Inner data for job status polling response"""
+    error_code: Optional[str] = None
     job_id: str
     job_type: str
     status: str = Field(..., description="pending | processing | completed | failed")

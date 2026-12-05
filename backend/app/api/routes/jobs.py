@@ -49,6 +49,7 @@ async def get_job_status(job_id: str):
             status=entry["status"],
             result=entry["result"],
             error=entry["error"],
+            error_code=entry.get("error_code"),
             queue_depth=job_manager.queue_depth,
         ),
     )
