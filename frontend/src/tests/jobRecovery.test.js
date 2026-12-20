@@ -2,6 +2,26 @@ import { recoverJob } from '../utils/jobRecovery'
 import { pollJobResult } from '../utils/api'
 jest.mock('../config/env.js', () => ({ ENV: { API_BASE_URL: '/api' } }))
 
+test('a stalled retry times out without replaying the request', async () => {
+  jest.useFakeTimers()
+  const original = window.fetch
+  const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true)
+  const poll = jest.fn().mockRejectedValue({ code: 'JOB_INTERRUPTED' })
+  window.fetch = jest.fn().mockResolvedValue({ ok: true, json: () => new Promise(() => {}) })
+  try {
+    const result = recoverJob(poll, 'parent', '/analyze', {})
+    const rejected = expect(result).rejects.toMatchObject({ type: 'TIMEOUT_ERROR' })
+    await jest.advanceTimersByTimeAsync(60000)
+    expect(window.fetch).toHaveBeenCalledTimes(1)
+    expect(window.fetch.mock.calls[0][1].signal.aborted).toBe(true)
+    await rejected
+  } finally {
+    window.fetch = original
+    confirm.mockRestore()
+    jest.useRealTimers()
+  }
+})
+
 test('slow jobs keep polling the same ID and remove the notice on completion', async () => {
   jest.useFakeTimers()
   const original = window.fetch

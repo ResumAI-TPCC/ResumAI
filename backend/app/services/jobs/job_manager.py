@@ -211,7 +211,11 @@ class JobManager:
                     await asyncio.to_thread(self._result_manager.set_completed, job.job_id, result)
                 except asyncio.CancelledError:
                     if settings.JOB_RESULTS_BUCKET:
-                        await asyncio.to_thread(self._result_manager.interrupt, job.job_id)
+                        try:
+                            await asyncio.to_thread(self._result_manager.interrupt, job.job_id)
+                        except Exception:
+                            # Readers can still fence the job when its deadline expires.
+                            logger.exception("Failed to record interruption for job %s", job.job_id)
                     raise
                 except Exception as exc:
                     if settings.JOB_RESULTS_BUCKET and isinstance(exc, (TimeoutError, PreconditionFailed)):

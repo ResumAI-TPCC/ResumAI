@@ -119,3 +119,32 @@ def test_cancel_retry_once(monkeypatch):
             await manager.submit_shared("analyze", payload)
 
     asyncio.run(exercise())
+
+
+async def test_shutdown_survives_interruption_write_failure(monkeypatch, caplog):
+    import asyncio
+    from app.core.config import settings
+    from app.schemas.resume_schema import ResumeAnalyzeRequest
+    from app.services.jobs.job_manager import JobManager
+
+    manager = JobManager()
+    store = manager._result_manager = MagicMock()
+    store.remaining.return_value = 600
+    store.interrupt.side_effect = OSError("storage unavailable")
+    monkeypatch.setattr(settings, "JOB_RESULTS_BUCKET", "test")
+    started = asyncio.Event()
+
+    async def blocked(*args):
+        started.set()
+        await asyncio.Event().wait()
+
+    manager._execute_job = blocked
+    payload = ResumeAnalyzeRequest(session_id=str(uuid4()))
+    job_id = await manager.submit_shared("analyze", payload)
+    await manager.start()
+    await asyncio.wait_for(started.wait(), 5)
+    # A second cancellation from wait_for would hide a swallowed shutdown signal.
+    await asyncio.wait_for(asyncio.shield(manager.stop()), 2)
+    store.interrupt.assert_called_once_with(job_id)
+    assert manager._worker_task.done()
+    assert "Failed to record interruption" in caplog.text

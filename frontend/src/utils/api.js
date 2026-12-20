@@ -1,4 +1,3 @@
-import { recoverJob } from './jobRecovery'
 /**
  * API Utility Functions - Connect to Backend Server
  * 
@@ -16,67 +15,15 @@ import { recoverJob } from './jobRecovery'
  */
 
 import { ENV } from '../config/env.js'
+import { recoverJob } from './jobRecovery'
+import { ApiError, ErrorTypes, DEFAULT_TIMEOUT, withRequestTimeout } from './requestTimeout'
+
+export { ApiError, ErrorTypes }
 
 const API_BASE_URL = ENV.API_BASE_URL;
-const DEFAULT_TIMEOUT = 60000; // 60 seconds
-
 // RA-82: Polling configuration
 const POLL_INTERVAL_MS = 2000;   // check every 2 seconds
 const POLL_TIMEOUT_MS = 120000;
-
-/**
- * Custom error class for API errors with classification
- */
-export class ApiError extends Error {
-  constructor(message, type = 'UNKNOWN_ERROR', originalError = null) {
-    super(message);
-    this.name = 'ApiError';
-    this.type = type;
-    this.originalError = originalError;
-  }
-}
-
-/**
- * Error types for classification
- */
-export const ErrorTypes = {
-  NETWORK_ERROR: 'NETWORK_ERROR',
-  TIMEOUT_ERROR: 'TIMEOUT_ERROR',
-  SERVER_ERROR: 'SERVER_ERROR',
-  CLIENT_ERROR: 'CLIENT_ERROR',
-  CANCELLED: 'CANCELLED',
-  VALIDATION_ERROR: 'VALIDATION_ERROR',
-  UNKNOWN_ERROR: 'UNKNOWN_ERROR',
-};
-
-/**
- * Create a timeout promise that rejects after specified milliseconds
- * @param {number} ms - Timeout in milliseconds
- * @param {AbortController} controller - AbortController to cancel the request
- * @returns {{ promise: Promise<never>, clear: () => void }}
- */
-function createTimeoutPromise(ms, controller) {
-  let timeoutId;
-
-  const promise = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => {
-      controller.abort();
-      reject(new ApiError(
-        `Request timed out after ${ms / 1000} seconds`,
-        ErrorTypes.TIMEOUT_ERROR
-      ));
-    }, ms);
-
-    controller.signal.addEventListener('abort', () => {
-      clearTimeout(timeoutId);
-    });
-  });
-
-  return {
-    promise,
-    clear: () => clearTimeout(timeoutId),
-  };
-}
 
 /**
  * Wrap fetch with timeout and abort support
@@ -87,19 +34,7 @@ function createTimeoutPromise(ms, controller) {
  * @returns {Promise<Response>} - Fetch response
  */
 async function fetchWithTimeout(url, options, controller, timeout = DEFAULT_TIMEOUT) {
-  const { promise: timeoutPromise, clear } = createTimeoutPromise(timeout, controller);
-
-  try {
-    return await Promise.race([
-      fetch(url, {
-        ...options,
-        signal: controller.signal,
-      }),
-      timeoutPromise,
-    ]);
-  } finally {
-    clear();
-  }
+  return withRequestTimeout(controller, signal => fetch(url, { ...options, signal }), timeout);
 }
 
 /**
@@ -391,7 +326,7 @@ export async function analyzeResume(sessionId, controller = null) {
       throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
     }
 
-    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/analyze`, requestBody, internalController.signal);
+    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/analyze`, requestBody, internalController);
     return { status: 'ok', data: jobResult };
   } catch (error) {
     console.error('Error in analyzeResume:', error);
@@ -444,7 +379,7 @@ export async function matchResumeWithJob(sessionId, jobDescription, jobTitle = '
       throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
     }
 
-    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/match`, requestBody, internalController.signal);
+    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/match`, requestBody, internalController);
     return { status: 'ok', data: jobResult };
   } catch (error) {
     console.error('Error in matchResumeWithJob:', error);
@@ -495,7 +430,7 @@ export async function optimizeResume(sessionId, jobDescription = '', template = 
       throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
     }
 
-    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/optimize`, requestBody, internalController.signal);
+    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/optimize`, requestBody, internalController);
     return { status: 'ok', data: jobResult };
   } catch (error) {
     console.error('Error in optimizeResume:', error);

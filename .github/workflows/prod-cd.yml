@@ -131,8 +131,9 @@ jobs:
           if [[ "$MIN" == 0 ]]; then
             [[ "$VERIFIED" == true ]] || exit 1
             gcloud run services describe prod-service --project="$GCP_PROJECT_ID" --region=asia-southeast1 --format=json |
-              jq -e --arg bucket "$BUCKET" --arg image "gcr.io/$GCP_PROJECT_ID/backend-prod:$GITHUB_SHA" '
+              jq -e --arg bucket "$BUCKET" --arg image "gcr.io/$GCP_PROJECT_ID/backend-prod:$GITHUB_SHA" --arg version "$APP_VERSION" '
                 .spec.template.spec.containers[0].image == $image and
+                ($version != "" and any(.spec.template.spec.containers[0].env[]; .name == "APP_VERSION" and .value == $version)) and
                 .status.latestReadyRevisionName == .status.latestCreatedRevisionName and
                 (.status.traffic[0].percent == 100 and .status.traffic[0].revisionName == .status.latestReadyRevisionName) and
                 any(.spec.template.spec.containers[0].env[]; .name == "JOB_RESULTS_BUCKET" and .value == $bucket)' >/dev/null
