@@ -29,6 +29,15 @@ npm run build
 npm install <package-name>
 ```
 
+## Backend warmup
+
+When the page first becomes visible, it sends one background GET to
+`${VITE_API_BASE_URL}/warmup`. Firebase forwards `/api/**` to Cloud Run.
+Rendering and uploads never wait for this request. It times out after 60 seconds
+and never retries or sends periodic traffic, so idle instances can scale to zero.
+An immediate upload can still overlap a cold start. A page view alone can start
+an instance, including its normal startup work.
+
 ## Tests and Lint
 
 Run both before committing; CI runs the same commands.
