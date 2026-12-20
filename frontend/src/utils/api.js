@@ -15,67 +15,15 @@
  */
 
 import { ENV } from '../config/env.js'
+import { recoverJob } from './jobRecovery'
+import { ApiError, ErrorTypes, DEFAULT_TIMEOUT, withRequestTimeout } from './requestTimeout'
+
+export { ApiError, ErrorTypes }
 
 const API_BASE_URL = ENV.API_BASE_URL;
-const DEFAULT_TIMEOUT = 60000; // 60 seconds
-
 // RA-82: Polling configuration
 const POLL_INTERVAL_MS = 2000;   // check every 2 seconds
-const POLL_TIMEOUT_MS  = 120000; // give up after 2 minutes
-
-/**
- * Custom error class for API errors with classification
- */
-export class ApiError extends Error {
-  constructor(message, type = 'UNKNOWN_ERROR', originalError = null) {
-    super(message);
-    this.name = 'ApiError';
-    this.type = type;
-    this.originalError = originalError;
-  }
-}
-
-/**
- * Error types for classification
- */
-export const ErrorTypes = {
-  NETWORK_ERROR: 'NETWORK_ERROR',
-  TIMEOUT_ERROR: 'TIMEOUT_ERROR',
-  SERVER_ERROR: 'SERVER_ERROR',
-  CLIENT_ERROR: 'CLIENT_ERROR',
-  CANCELLED: 'CANCELLED',
-  VALIDATION_ERROR: 'VALIDATION_ERROR',
-  UNKNOWN_ERROR: 'UNKNOWN_ERROR',
-};
-
-/**
- * Create a timeout promise that rejects after specified milliseconds
- * @param {number} ms - Timeout in milliseconds
- * @param {AbortController} controller - AbortController to cancel the request
- * @returns {{ promise: Promise<never>, clear: () => void }}
- */
-function createTimeoutPromise(ms, controller) {
-  let timeoutId;
-
-  const promise = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => {
-      controller.abort();
-      reject(new ApiError(
-        `Request timed out after ${ms / 1000} seconds`,
-        ErrorTypes.TIMEOUT_ERROR
-      ));
-    }, ms);
-
-    controller.signal.addEventListener('abort', () => {
-      clearTimeout(timeoutId);
-    });
-  });
-
-  return {
-    promise,
-    clear: () => clearTimeout(timeoutId),
-  };
-}
+const POLL_TIMEOUT_MS = 120000;
 
 /**
  * Wrap fetch with timeout and abort support
@@ -86,19 +34,7 @@ function createTimeoutPromise(ms, controller) {
  * @returns {Promise<Response>} - Fetch response
  */
 async function fetchWithTimeout(url, options, controller, timeout = DEFAULT_TIMEOUT) {
-  const { promise: timeoutPromise, clear } = createTimeoutPromise(timeout, controller);
-
-  try {
-    return await Promise.race([
-      fetch(url, {
-        ...options,
-        signal: controller.signal,
-      }),
-      timeoutPromise,
-    ]);
-  } finally {
-    clear();
-  }
+  return withRequestTimeout(controller, signal => fetch(url, { ...options, signal }), timeout);
 }
 
 /**
@@ -139,14 +75,15 @@ function sleep(ms, signal = null) {
       return;
     }
 
-    const timeoutId = setTimeout(resolve, ms);
-
-    if (signal) {
-      signal.addEventListener('abort', () => {
-        clearTimeout(timeoutId);
-        reject(new ApiError('Request cancelled', ErrorTypes.CANCELLED));
-      }, { once: true });
-    }
+    const abort = () => {
+      clearTimeout(timeoutId);
+      reject(new ApiError('Request cancelled', ErrorTypes.CANCELLED));
+    };
+    const timeoutId = setTimeout(() => {
+      signal?.removeEventListener('abort', abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', abort, { once: true });
   });
 }
 
@@ -159,55 +96,70 @@ function sleep(ms, signal = null) {
  * @throws {ApiError} On job failure, timeout, or network error
  */
 export async function pollJobResult(jobId, controller = null) {
-  const deadline = Date.now() + POLL_TIMEOUT_MS;
+  const slowAt = Date.now() + POLL_TIMEOUT_MS;
+  const deadline = slowAt + 10 * 60 * 1000;
+  let notice;
   const signal = controller?.signal ?? null;
 
-  while (Date.now() < deadline) {
-    if (signal?.aborted) {
-      throw new ApiError('Request cancelled', ErrorTypes.CANCELLED);
-    }
-
-    let res;
-    try {
-      res = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { signal });
-    } catch (error) {
-      // Network error during fetch - log and continue polling
-      if (error.name === 'AbortError') {
+  try {
+    while (Date.now() < deadline) {
+      if (!notice && Date.now() >= slowAt) {
+        notice = document.createElement('div');
+        notice.setAttribute('role', 'status');
+        notice.textContent = 'Taking longer than expected. Checking the original job. No new request submitted.';
+        notice.style.cssText = 'position:fixed;bottom:1rem;left:5%;max-width:90%;padding:1rem;background:#172554;color:white;z-index:9999;border-radius:.5rem';
+        document.body.appendChild(notice);
+      }
+      if (signal?.aborted) {
         throw new ApiError('Request cancelled', ErrorTypes.CANCELLED);
       }
-      console.warn(`Fetch failed for job ${jobId}, retrying...`, error);
-      await sleep(POLL_INTERVAL_MS, signal);
-      continue;
+
+      let res;
+      try {
+        res = await fetch(`${API_BASE_URL}/jobs/${jobId}`, { signal });
+      } catch (error) {
+        // Network error during fetch - log and continue polling
+        if (error.name === 'AbortError') {
+          throw new ApiError('Request cancelled', ErrorTypes.CANCELLED);
+        }
+        console.warn(`Fetch failed for job ${jobId}, retrying...`, error);
+        await sleep(notice ? 10000 : POLL_INTERVAL_MS, signal);
+        continue;
+      }
+
+      // Successfully got a response - now parse it
+      if (res.status === 404) {
+        throw new ApiError('Job not found or result expired. No retry submitted.', ErrorTypes.CLIENT_ERROR);
+      }
+      if (!res.ok) {
+        throw new ApiError(`Polling error: ${res.status}`, ErrorTypes.SERVER_ERROR);
+      }
+
+      const body = await res.json();
+      const { status, result, error } = body?.data ?? {};
+
+      if (status === 'completed') {
+        // Ensure we return the result even if it's null/undefined
+        // The caller should handle empty results
+        return result !== undefined ? result : {};
+      }
+      if (status === 'failed') {
+        const failure = new ApiError(error || 'Job processing failed.', ErrorTypes.SERVER_ERROR);
+        failure.code = body.data.error_code;
+        throw failure;
+      }
+      // status === 'pending' or 'processing' — keep polling
+
+      await sleep(notice ? 10000 : POLL_INTERVAL_MS, signal);
     }
 
-    // Successfully got a response - now parse it
-    if (res.status === 404) {
-      throw new ApiError('Job not found or result has expired. Please try again.', ErrorTypes.CLIENT_ERROR);
-    }
-    if (!res.ok) {
-      throw new ApiError(`Polling error: ${res.status}`, ErrorTypes.SERVER_ERROR);
-    }
-
-    const body = await res.json();
-    const { status, result, error } = body?.data ?? {};
-
-    if (status === 'completed') {
-      // Ensure we return the result even if it's null/undefined
-      // The caller should handle empty results
-      return result !== undefined ? result : {};
-    }
-    if (status === 'failed') {
-      throw new ApiError(error || 'Job processing failed. Please try again.', ErrorTypes.SERVER_ERROR);
-    }
-    // status === 'pending' or 'processing' — keep polling
-
-    await sleep(POLL_INTERVAL_MS, signal);
+    throw new ApiError(
+      'Could not confirm job status. No retry submitted.',
+      ErrorTypes.TIMEOUT_ERROR
+    );
+  } finally {
+    notice?.remove();
   }
-
-  throw new ApiError(
-    'Request timed out. The server is taking too long. Please try again.',
-    ErrorTypes.TIMEOUT_ERROR
-  );
 }
 
 /**
@@ -322,6 +274,7 @@ export async function analyzeResume(sessionId, controller = null) {
   const internalController = controller || new AbortController();
 
   try {
+    const requestBody = { session_id: sessionId.trim() };
     const response = await fetchWithTimeout(
       `${API_BASE_URL}/resumes/analyze`,
       {
@@ -329,7 +282,7 @@ export async function analyzeResume(sessionId, controller = null) {
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ session_id: sessionId.trim() }),
+        body: JSON.stringify(requestBody),
       },
       internalController
     );
@@ -373,7 +326,7 @@ export async function analyzeResume(sessionId, controller = null) {
       throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
     }
 
-    const jobResult = await pollJobResult(jobId, internalController);
+    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/analyze`, requestBody, internalController);
     return { status: 'ok', data: jobResult };
   } catch (error) {
     console.error('Error in analyzeResume:', error);
@@ -394,6 +347,12 @@ export async function matchResumeWithJob(sessionId, jobDescription, jobTitle = '
   const internalController = controller || new AbortController();
 
   try {
+    const requestBody = {
+          session_id: sessionId,
+          job_description: jobDescription,
+          job_title: jobTitle,
+          company_name: companyName,
+        };
     const response = await fetchWithTimeout(
       `${API_BASE_URL}/resumes/match`,
       {
@@ -401,12 +360,7 @@ export async function matchResumeWithJob(sessionId, jobDescription, jobTitle = '
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          session_id: sessionId,
-          job_description: jobDescription,
-          job_title: jobTitle,
-          company_name: companyName,
-        }),
+        body: JSON.stringify(requestBody),
       },
       internalController
     );
@@ -425,7 +379,7 @@ export async function matchResumeWithJob(sessionId, jobDescription, jobTitle = '
       throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
     }
 
-    const jobResult = await pollJobResult(jobId, internalController);
+    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/match`, requestBody, internalController);
     return { status: 'ok', data: jobResult };
   } catch (error) {
     console.error('Error in matchResumeWithJob:', error);
@@ -445,6 +399,11 @@ export async function optimizeResume(sessionId, jobDescription = '', template = 
   const internalController = controller || new AbortController();
   
   try {
+    const requestBody = {
+          session_id: sessionId,
+          job_description: jobDescription,
+          template,
+        };
     const response = await fetchWithTimeout(
       `${API_BASE_URL}/resumes/optimize`,
       {
@@ -452,11 +411,7 @@ export async function optimizeResume(sessionId, jobDescription = '', template = 
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          session_id: sessionId,
-          job_description: jobDescription,
-          template,
-        }),
+        body: JSON.stringify(requestBody),
       },
       internalController
     );
@@ -475,7 +430,7 @@ export async function optimizeResume(sessionId, jobDescription = '', template = 
       throw new ApiError('Invalid response format from server', ErrorTypes.SERVER_ERROR);
     }
 
-    const jobResult = await pollJobResult(jobId, internalController);
+    const jobResult = await recoverJob(id => pollJobResult(id, internalController), jobId, `${API_BASE_URL}/resumes/optimize`, requestBody, internalController);
     return { status: 'ok', data: jobResult };
   } catch (error) {
     console.error('Error in optimizeResume:', error);

@@ -28,7 +28,9 @@ async def get_job_status(job_id: str):
     Returns 404 if the job_id is unknown or the result has expired (TTL = 30 min).
     """
     result_manager = get_result_manager()
-    entry = result_manager.get(job_id)
+    from starlette.concurrency import run_in_threadpool
+
+    entry = await run_in_threadpool(result_manager.get, job_id)
 
     if entry is None:
         raise HTTPException(
@@ -47,6 +49,7 @@ async def get_job_status(job_id: str):
             status=entry["status"],
             result=entry["result"],
             error=entry["error"],
+            error_code=entry.get("error_code"),
             queue_depth=job_manager.queue_depth,
         ),
     )

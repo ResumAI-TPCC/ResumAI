@@ -91,9 +91,12 @@ jobs:
 
     - name: 'Deploy to Cloud Run'
       run: |
-        # The job queue and results live in process memory, so the service must
-        # run as a single instance with CPU kept on for the background worker.
+        # Keep the existing in-memory queue and background CPU allocation.
+        # Allow idle scale-to-zero; queued jobs/results are not durable.
         gcloud run deploy ${SERVICE_NAME} \
+          --scaling=auto \
+          --min=0 \
+          --min-instances=0 \
           --max-instances=1 \
           --no-cpu-throttling \
           --image gcr.io/${PROJECT_ID}/${IMAGE_NAME}:${{ github.event.workflow_run.head_sha }} \
@@ -107,6 +110,7 @@ jobs:
           --update-env-vars "GCP_PROJECT_ID=$PROJECT_ID" \
           --update-env-vars "GCS_BUCKET_NAME=$GCS_BUCKET_NAME" \
           --update-env-vars "GCS_OBJECT_PREFIX=$GCS_OBJECT_PREFIX" \
+          --update-env-vars "JOB_RESULTS_BUCKET=resumai-platform-qa-job-results" \
           --update-env-vars "ALLOWED_ORIGINS=$ALLOWED_ORIGINS" \
           --update-env-vars "APP_VERSION=QA" \
           --update-secrets "GEMINI_API_KEY=gemini-api-key:${GEMINI_API_KEY_SECRET_VERSION}"

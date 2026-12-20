@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     # Job queue settings (RA-82)
     MAX_QUEUE_SIZE: int = 20
     RESULT_TTL_SECONDS: int = 1800  # 30 minutes
+    JOB_RESULTS_BUCKET: str = ""
 
     # RAG retrieval timeout (seconds). Stalls must not block the serial job worker.
     RAG_RETRIEVAL_TIMEOUT_SECONDS: float = 10.0

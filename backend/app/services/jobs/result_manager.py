@@ -115,4 +115,9 @@ class ResultManager:
 @lru_cache
 def get_result_manager() -> ResultManager:
     """Return the singleton ResultManager instance."""
+    if settings.JOB_RESULTS_BUCKET:
+        from app.services.jobs.shared_results import SharedResults
+        from app.services.storage.gcs_service import get_gcs_client
+
+        return SharedResults(get_gcs_client().bucket(settings.JOB_RESULTS_BUCKET))
     return ResultManager()
