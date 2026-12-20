@@ -115,6 +115,7 @@ Interactive docs: http://localhost:8000/api/docs
 
 | Endpoint                  | Method | Description                                         |
 | ------------------------- | ------ | --------------------------------------------------- |
+| `/api/warmup`             | GET    | Wake the service via Firebase (uncached 204)        |
 | `/api/resumes/`           | POST   | Upload resume file, returns `session_id`            |
 | `/api/resumes/analyze`    | POST   | Queue analysis job, returns `job_id` (202)          |
 | `/api/resumes/match`      | POST   | Queue resume–job match job, returns `job_id` (202)  |
@@ -155,6 +156,9 @@ if interrupted after dispatch. Closing the page loses the retry prompt.
    needs bucket metadata read access. Check inherited IAM grants separately.
 2. Release backend and frontend with both minimums at 1. Verify all five jobs,
    repeat lookup after an instance change and check interrupted-job recovery.
+   Check that a fresh visible page sends one GET to `/api/warmup` and receives
+   204. In QA with both minimums at 0, repeat from idle and compare first upload
+   latency with and without the warmup request. No periodic requests should follow.
    Pre-rollout jobs held only in memory cannot migrate. Drain work before release.
 3. Only after verification, deploy the same release with min_instances set
    to 0 and recovery_verified enabled. Watch failed jobs, early 404s, latency,
